@@ -31,6 +31,8 @@ TZ = ZoneInfo(os.environ.get("DASH_TZ", "Asia/Ho_Chi_Minh"))
 # Bố cục (biến DASH_LAYOUT): lich = ngày + thời tiết ở đầu (mặc định) · claude = bỏ đầu trang, mục Claude to ở trên cùng
 TITLE = os.environ.get("DASH_TITLE") or "Claude"   # tiêu đề bố cục "claude"
 LAYOUT = (os.environ.get("DASH_LAYOUT") or "lich").strip().lower()
+# Phần dưới màn hình (DASH_BOTTOM): gsc = biểu đồ Google Search Console (mặc định) · lich = việc cần làm + lịch
+BOTTOM = (os.environ.get("DASH_BOTTOM") or "gsc").strip().lower()
 SKIP_CALENDARS = {s.strip() for s in os.environ.get("DASH_SKIP_CALENDARS", "").split(",") if s.strip()}
 
 FONT_DIR = Path(__file__).parent / "fonts"
@@ -219,6 +221,13 @@ def fetch_appscript(url: str, today: date) -> tuple[list[Event], list[Task]]:
         raise SystemExit(f"Apps Script báo lỗi: {data['error']} (kiểm tra token trong DATA_URL)")
     global CLAUDE_USAGE
     CLAUDE_USAGE = data.get("claude")
+    global GSC
+    GSC = data.get("gsc")
+    if GSC:
+        if GSC.get("error"):
+            print("Search Console lỗi:", GSC["error"])
+        for st in GSC.get("sites", []):
+            print("GSC", st.get("site"), st.get("error") or f"{len(st.get('days', []))} ngày")
     if CLAUDE_USAGE:
         fb = _find_fable(CLAUDE_USAGE)
         print("Fable:", f"{fb.get('utilization')}%" if fb else "không thấy trong số liệu")
@@ -226,6 +235,7 @@ def fetch_appscript(url: str, today: date) -> tuple[list[Event], list[Task]]:
 
 
 # ---------------------------------------------------------------- mức dùng Claude
+GSC: dict | None = None   # {"fetched_at", "sites": [{"site", "property", "days": [{"d","c","i","p"}], "error"}]}
 CLAUDE_USAGE: dict | None = None   # {"five_hour": {"utilization", "resets_at"}, "seven_day": {...}, "fetched_at"}
 THU_NGAN = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
 
@@ -655,6 +665,116 @@ def due_tag(t: Task, today: date):
     return f"{t.due.day}/{t.due.month}"
 
 
+# ---------------------------------------------------------------- Google Search Console
+def fmt_num(n: float) -> str:
+    n = round(n)
+    if n >= 100000:
+        return f"{n / 1000:.0f}K"
+    if n >= 10000:
+        return f"{n / 1000:.1f}K".replace(".", ",")
+    return f"{n:,}".replace(",", ".")
+
+
+def _gsc_series(st: dict, last: date, n: int = 28):
+    by = {x["d"]: x for x in st.get("days", [])}
+    days = [last - timedelta(days=n - 1 - k) for k in range(n)]
+    clicks = [by.get(dd.isoformat(), {}).get("c", 0) for dd in days]
+    imps = [by.get(dd.isoformat(), {}).get("i", 0) for dd in days]
+    return days, clicks, imps
+
+
+def _delta_txt(cur: float, prev: float):
+    if prev <= 0:
+        return ("mới", 1) if cur > 0 else ("–", 0)
+    pct = (cur - prev) / prev * 100
+    if abs(pct) < 0.5:
+        return "0%", 0
+    return f"{'▲' if pct > 0 else '▼'} {abs(pct):.0f}%", (1 if pct > 0 else -1)
+
+
+def draw_gsc(d, y: int, bottom: int, gsc: dict | None, now: datetime):
+    """Mỗi website 1 hàng: tên · click 7 ngày · % so với 7 ngày trước · biểu đồ cột click 28 ngày."""
+    sites = (gsc or {}).get("sites") or []
+    last_dates = [date.fromisoformat(x["d"]) for st in sites for x in st.get("days", [])]
+    last = max(last_dates) if last_dates else None
+
+    tot7 = tot_prev = 0
+    series = []
+    for st in sites:
+        if st.get("error") or last is None:
+            series.append(None)
+            continue
+        days, clicks, imps = _gsc_series(st, last)
+        series.append((days, clicks, imps))
+        tot7 += sum(clicks[-7:])
+        tot_prev += sum(clicks[-14:-7])
+    right = ""
+    if last:
+        dt, _ = _delta_txt(tot7, tot_prev)
+        right = f"click 7 ngày · tổng {fmt_num(tot7)} {dt}"
+    y = section_title(d, y, "Search Console", right)
+
+    if not gsc:
+        d.text((MARGIN, y + 6), "Chưa có số liệu Search Console.", font=font("Regular", 32), fill=MID)
+        d.text((MARGIN, y + 52), "Cập nhật apps_script.gs theo README (Phần 6).", font=font("Regular", 24), fill=MID)
+        return y + 100, None
+    if gsc.get("error"):
+        d.text((MARGIN, y + 6), "Search Console báo lỗi:", font=font("SemiBold", 30), fill=BLACK)
+        for k, ln in enumerate(wrap(d, gsc["error"], font("Regular", 24), W - 2 * MARGIN, 3)):
+            d.text((MARGIN, y + 50 + 34 * k), ln, font=font("Regular", 24), fill=DARK)
+        return y + 160, None
+
+    n = max(1, len(sites))
+    row_h = min(170, (bottom - y) / n)
+    left_w = 330
+    f_site, f_big, f_small = font("Bold", 28), font("Bold", 40), font("Medium", 22)
+    for k, (st, ser) in enumerate(zip(sites, series)):
+        top = y + k * row_h
+        name = st.get("site", "?")
+        d.text((MARGIN, top + 4), fit(d, name, f_site, left_w - 10), font=f_site, fill=BLACK)
+        if ser is None:
+            d.text((MARGIN, top + 46), fit(d, st.get("error", "không có số liệu"), font("Regular", 24), W - 2 * MARGIN),
+                   font=font("Regular", 24), fill=MID)
+        else:
+            days, clicks, imps = ser
+            c7, p7 = sum(clicks[-7:]), sum(clicks[-14:-7])
+            i7 = sum(imps[-7:])
+            big = fmt_num(c7)
+            d.text((MARGIN, top + 40), big, font=f_big, fill=BLACK)
+            bw = d.textlength(big, font=f_big)
+            dt, sign = _delta_txt(c7, p7)
+            fb = font("SemiBold", 22)
+            tw = d.textlength(dt, font=fb)
+            bx, by_ = MARGIN + bw + 14, top + 52
+            if sign < 0:   # giảm: nền đen cho dễ thấy
+                d.rounded_rectangle([bx, by_, bx + tw + 20, by_ + 32], radius=16, fill=BLACK)
+                d.text((bx + 10, by_ + 16), dt, font=fb, fill=WHITE, anchor="lm")
+            else:
+                d.rounded_rectangle([bx, by_, bx + tw + 20, by_ + 32], radius=16, outline=DARK, width=2)
+                d.text((bx + 10, by_ + 16), dt, font=fb, fill=BLACK, anchor="lm")
+
+            # biểu đồ cột: 28 ngày, 7 ngày gần nhất màu đen
+            cx0, cx1 = MARGIN + left_w, W - MARGIN
+            cy1 = top + row_h - 30
+            cy0 = top + 6
+            mx = max(clicks) or 1
+            gap = 3
+            bar_w = (cx1 - cx0 - gap * (len(clicks) - 1)) / len(clicks)
+            for j, v in enumerate(clicks):
+                x = cx0 + j * (bar_w + gap)
+                h = max(2, (cy1 - cy0) * v / mx) if v else 2
+                d.rounded_rectangle([x, cy1 - h, x + bar_w, cy1], radius=2,
+                                    fill=BLACK if j >= len(clicks) - 7 else LIGHT)
+            d.line([(cx0, cy1 + 2), (cx1, cy1 + 2)], fill=MID, width=1)
+            fm = font("Regular", 20)
+            lab = f"max {fmt_num(mx)}/ngày"
+            d.text((cx1 - d.textlength(lab, font=fm), cy1 + 4), lab, font=fm, fill=MID)
+            d.text((cx0, cy1 + 4), f"từ {days[0].day}/{days[0].month} · {fmt_num(i7)} hiển thị/7 ngày", font=fm, fill=MID)
+        if k < n - 1:
+            d.line([(MARGIN, top + row_h - 3), (W - MARGIN, top + row_h - 3)], fill=PALE, width=2)
+    return y + n * row_h, last
+
+
 def render(events: list[Event], tasks: list[Task], now: datetime, weather: Weather | None = None) -> Image.Image:
     from lunar import solar_to_lunar, year_name
 
@@ -699,6 +819,13 @@ def render(events: list[Event], tasks: list[Task], now: datetime, weather: Weath
             d.line([(MARGIN, y), (W - MARGIN, y)], fill=PALE, width=2)
             y += 28
 
+    footer_y = H - 64
+    gsc_last = None
+    if BOTTOM == "gsc":
+        _, gsc_last = draw_gsc(d, y, footer_y - 12, GSC, now)
+        draw_footer(d, now, footer_y, gsc_last)
+        return img
+
     ev_today = sorted([e for e in events if event_day(e) == today], key=lambda e: (not e.all_day, e.start or now))
     ev_tom = sorted([e for e in events if event_day(e) == tomorrow], key=lambda e: (not e.all_day, e.start or now))
     timed = [e for e in ev_today if not e.all_day]
@@ -719,7 +846,6 @@ def render(events: list[Event], tasks: list[Task], now: datetime, weather: Weath
         y += ch + 34
 
     # ---- tính trước khối dưới cùng (lịch hôm nay + ngày mai) để todo lấp phần giữa
-    footer_y = H - 64
     min_todo = 62 + 3 * 72 if tasks else 140   # luôn chừa chỗ cho ít nhất ~3 việc
     cal_max, tom_max = 6, 3
 
@@ -812,9 +938,14 @@ def render(events: list[Event], tasks: list[Task], now: datetime, weather: Weath
         d.text((MARGIN + time_w, y - 2), fit(d, e.title, f_ev, W - 2 * MARGIN - time_w), font=f_ev, fill=DARK)
         y += 44
 
-    # ============ FOOTER
+    draw_footer(d, now, footer_y, None)
+    return img
+
+
+def draw_footer(d, now: datetime, footer_y: int, gsc_last: date | None):
     d.line([(MARGIN, footer_y), (W - MARGIN, footer_y)], fill=LIGHT, width=2)
-    d.text((MARGIN, footer_y + 16), f"Cập nhật {now.strftime('%H:%M %d/%m')}", font=font("Regular", 24), fill=MID)
+    left = f"Cập nhật {now.strftime('%H:%M %d/%m')}" + (f" · GSC đến {gsc_last.day}/{gsc_last.month}" if gsc_last else "")
+    d.text((MARGIN, footer_y + 16), left, font=font("Regular", 24), fill=MID)
     if LAYOUT == "claude" and CLAUDE_USAGE and CLAUDE_USAGE.get("fetched_at"):
         try:
             ft = datetime.fromisoformat(CLAUDE_USAGE["fetched_at"].replace("Z", "+00:00")).astimezone(TZ)
@@ -824,7 +955,6 @@ def render(events: list[Event], tasks: list[Task], now: datetime, weather: Weath
             d.text((W - MARGIN - d.textlength(note, font=fn), footer_y + 16), note, font=fn, fill=BLACK if stale else MID)
         except ValueError:
             pass
-    return img
 
 
 def main():
@@ -844,8 +974,9 @@ def main():
         sample = json.loads(Path(args.sample).read_text(encoding="utf-8"))
         w = sample.get("weather")
         weather = Weather(**w) if w else None
-        global CLAUDE_USAGE
+        global CLAUDE_USAGE, GSC
         CLAUDE_USAGE = sample.get("claude")
+        GSC = sample.get("gsc")
     else:
         if os.environ.get("DATA_URL"):
             events, tasks = fetch_appscript(os.environ["DATA_URL"], now.date())
