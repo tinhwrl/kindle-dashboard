@@ -49,6 +49,7 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           DASH_SKIP_CALENDARS: ${{ vars.DASH_SKIP_CALENDARS }}
           DASH_LAYOUT: ${{ vars.DASH_LAYOUT || 'claude' }}   # claude (mặc định: Claude to + thời tiết + việc + lịch) / lich
+          DASH_BOTTOM: ${{ vars.DASH_BOTTOM || 'gsc' }}   # gsc (mặc định: biểu đồ Search Console) / lich (việc cần làm + lịch)
           # Toạ độ thành phố cho thời tiết — sửa 2 số dưới (lấy từ Google Maps)
           DASH_LAT: "21.0285"
           DASH_LON: "105.8542"
